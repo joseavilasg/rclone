@@ -325,7 +325,7 @@ func TestUploadCommitDedupeVisible(t *testing.T) {
 	pre, err := f.client.UploadPre(ctx, "dup.bin", "0", 12, "text/plain")
 	require.NoError(t, err)
 
-	require.NoError(t, f.uploadCommit(ctx, pre, "d41d8cd98f00b204e9800998ecf8427e", "da39a3ee5e6b4b0d3255bfef95601890afd80709", []string{"etag1"}))
+	require.NoError(t, f.uploadCommit(ctx, "dup.bin", pre, "d41d8cd98f00b204e9800998ecf8427e", "da39a3ee5e6b4b0d3255bfef95601890afd80709", []string{"etag1"}))
 
 	o, err := f.NewObject(ctx, "dup.bin")
 	require.NoError(t, err, "object must be findable immediately after an instant-deduped commit")
@@ -378,6 +378,58 @@ func dupSrc() fs.ObjectInfo {
 
 func noHashSrc() fs.ObjectInfo {
 	return object.NewStaticObjectInfo("dup.bin", time.Now(), 12, true, nil, nil)
+}
+
+// TestPutReplacesTheNameAnInstantUploadFound pins the replacement contract: a quark
+// instant upload creates a second entry beside a file of the same name, so Put removes the
+// previous entry and gives the committed one its name.
+func TestPutReplacesTheNameAnInstantUploadFound(t *testing.T) {
+	var mu sync.Mutex
+	var deleted, renamed []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(r.URL.Path, "/file/upload/pre"):
+			io.WriteString(w, `{"status":200,"code":0,"data":{"task_id":"t1","fid":"f1"},"metadata":{"part_size":4194304}}`)
+		case strings.Contains(r.URL.Path, "/file/update/hash"):
+			io.WriteString(w, `{"status":200,"code":0,"data":{"finish":true,"fid":"f1"}}`)
+		case strings.Contains(r.URL.Path, "/file/delete"):
+			mu.Lock()
+			deleted = append(deleted, string(body))
+			mu.Unlock()
+			io.WriteString(w, `{"status":200,"code":0,"data":{}}`)
+		case strings.Contains(r.URL.Path, "/file/rename"):
+			mu.Lock()
+			renamed = append(renamed, string(body))
+			mu.Unlock()
+			io.WriteString(w, `{"status":200,"code":0,"data":{}}`)
+		case strings.Contains(r.URL.Path, "/file/sort"):
+			// The name holds the previous entry, which the instant upload did not replace.
+			io.WriteString(w, `{"status":200,"code":0,"data":{"list":[{"fid":"f0","file_name":"dup.bin","size":12,"file":true}]},"metadata":{"_size":100,"_page":1,"_count":0,"_total":0,"way":"normal"}}`)
+		default:
+			t.Errorf("unexpected upload API call: %s", r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, _ := fs.AddConfig(context.Background())
+	client := api.NewClient(ctx, srv.Client(), srv.Client(), srv.URL+"/1/clouddrive", "https://pan.quark.cn", "ucpro", "")
+	f := &Fs{client: client, dirIDs: map[string]string{}, opt: Options{RootFolderID: "0"}}
+
+	var reads int64
+	counted := &readCounter{r: bytes.NewReader([]byte("hello world!")), n: &reads}
+	_, err := f.Put(ctx, counted, dupSrc())
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, deleted, 1, "the previous entry must leave so the committed one takes the name")
+	assert.Contains(t, deleted[0], `"f0"`)
+	require.Len(t, renamed, 1, "the committed entry must take the name of the file")
+	assert.Contains(t, renamed[0], `"f1"`)
+	assert.Contains(t, renamed[0], "dup.bin")
 }
 
 // readCounter counts how many bytes a wrapped reader actually provided, to
@@ -495,7 +547,7 @@ func TestPumpUploadsInOrder(t *testing.T) {
 	}
 	wantMD5 := md5.Sum(sequential)
 
-	w := newChunkWriter(nil, api.UpPreResp{}, "", false, parts)
+	w := newChunkWriter(nil, "x.bin", api.UpPreResp{}, "", false, parts)
 	var mu sync.Mutex
 	var order []int
 	w.upload = func(ctx context.Context, idx int, buf []byte) (string, error) {
@@ -530,7 +582,7 @@ func TestPumpUploadsInOrder(t *testing.T) {
 // blocks until the missing head arrives and drains.
 func TestPumpBoundDrains(t *testing.T) {
 	const parts = 10
-	w := newChunkWriter(nil, api.UpPreResp{}, "", false, parts)
+	w := newChunkWriter(nil, "x.bin", api.UpPreResp{}, "", false, parts)
 	var mu sync.Mutex
 	var order []int
 	w.upload = func(ctx context.Context, idx int, buf []byte) (string, error) {
@@ -569,7 +621,7 @@ func TestPumpBoundDrains(t *testing.T) {
 // waiters with an error instead of hanging them.
 func TestPumpFailureWakes(t *testing.T) {
 	const parts = 10
-	w := newChunkWriter(nil, api.UpPreResp{}, "", false, parts)
+	w := newChunkWriter(nil, "x.bin", api.UpPreResp{}, "", false, parts)
 	w.upload = func(ctx context.Context, idx int, buf []byte) (string, error) {
 		if idx == 0 {
 			return "", fmt.Errorf("boom")

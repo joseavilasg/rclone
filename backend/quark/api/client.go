@@ -748,8 +748,9 @@ func (c *Client) UploadFinish(ctx context.Context, pre UpPreResp) error {
 
 // UploadHash registers the content hashes for an upload task with the server.
 // It returns finish=true when the file already exists server-side, in which
-// case the entry is created instantly and no further upload is needed.
-func (c *Client) UploadHash(ctx context.Context, pre UpPreResp, md5, sha1 string) (bool, error) {
+// case the entry is created instantly and no further upload is needed, together
+// with the fid of the entry it created.
+func (c *Client) UploadHash(ctx context.Context, pre UpPreResp, md5, sha1 string) (bool, string, error) {
 	body := map[string]any{
 		"md5":     md5,
 		"sha1":    sha1,
@@ -757,7 +758,7 @@ func (c *Client) UploadHash(ctx context.Context, pre UpPreResp, md5, sha1 string
 	}
 	var resp HashResp
 	if err := c.Do(ctx, http.MethodPost, "/file/update/hash", nil, body, &resp); err != nil {
-		return false, fmt.Errorf("quark: upload hash: %w", err)
+		return false, "", fmt.Errorf("quark: upload hash: %w", err)
 	}
-	return resp.Data.Finish, nil
+	return resp.Data.Finish, resp.Data.Fid, nil
 }
