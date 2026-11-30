@@ -169,6 +169,10 @@ func (c *Client) rotateCookie(res *http.Response) {
 // because the name collides with an entry that already exists (同名冲突).
 const codeNameConflict = 23008
 
+// codeAlreadyDeleted is the envelope code quark returns when the entry is no longer
+// there, as when the upload that replaced it moved it away first (文件已经删除).
+const codeAlreadyDeleted = 23004
+
 // APIError is a response whose envelope reports a failure. The code is kept
 // because some codes only mean that someone else got there first, which the
 // caller has to tell apart from a real failure.
@@ -180,6 +184,14 @@ type APIError struct {
 
 func (e *APIError) Error() string {
 	return fmt.Sprintf("quark: %s (status %d, code %d)", e.Message, e.Status, e.Code)
+}
+
+// IsAlreadyGone reports whether err is quark refusing to remove an entry it no longer
+// holds. A replacement upload may have moved the previous entry away already, so the
+// removal is not a failure.
+func IsAlreadyGone(err error) bool {
+	var e *APIError
+	return errors.As(err, &e) && e.Code == codeAlreadyDeleted
 }
 
 // IsDirExists reports whether err is quark refusing a create because a

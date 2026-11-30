@@ -451,48 +451,58 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if !ok {
 		return nil, fmt.Errorf("quark: can't move non-quark object %T", src)
 	}
-	srcDir, srcLeaf := splitRemote(o.remote)
-	dstDir, dstLeaf := splitRemote(remote)
-	leaf := f.opt.Enc.FromStandardName(dstLeaf)
-	if o.fs == f && srcDir == dstDir {
-		// Both paths are relative to this root, so they can be compared as
-		// strings and only a rename is left to do.
-		if srcLeaf != dstLeaf {
-			if err := f.client.Rename(ctx, o.info.Fid, leaf); err != nil {
-				return nil, fmt.Errorf("quark: rename %q: %w", src, err)
-			}
-		}
-	} else {
-		// The two paths are relative to their own roots, so the same string
-		// can mean a different folder on each side and comparing them would
-		// read a cross-root move as "the file is already there": no API call
-		// and a success reported for a transfer that never happened. Resolve
-		// each side in its own Fs and compare the folder ids instead, which
-		// is what /file/move takes: a fid names a folder anywhere in the
-		// account.
-		dstDirID, err := f.resolveDir(ctx, dstDir)
-		if err != nil {
-			return nil, err
-		}
-		srcDirID, err := o.fs.resolveDir(ctx, srcDir)
-		if err != nil {
-			return nil, err
-		}
-		if srcDirID != dstDirID {
-			if err := f.client.Move(ctx, o.info.Fid, dstDirID); err != nil {
-				return nil, fmt.Errorf("quark: move %q: %w", src, err)
-			}
-		}
-		if srcLeaf != dstLeaf {
-			if err := f.client.Rename(ctx, o.info.Fid, leaf); err != nil {
-				return nil, fmt.Errorf("quark: rename %q: %w", src, err)
-			}
-		}
+
+	if err := f.moveEntry(ctx, o, remote); err != nil {
+		return nil, err
 	}
+
 	f.purgeDirs()
 	oo := *o
 	oo.remote = remote
 	return &oo, nil
+}
+
+// moveEntry renames the object inside its folder, or moves it to another folder and names
+// it there, depending on where the two paths point.
+func (f *Fs) moveEntry(ctx context.Context, o *Object, remote string) error {
+	srcDir, srcLeaf := splitRemote(o.remote)
+	dstDir, dstLeaf := splitRemote(remote)
+
+	if o.fs == f && srcDir == dstDir {
+		// Both paths are relative to this root, so a rename is all that is left.
+		return f.renameEntry(ctx, o, srcLeaf, dstLeaf)
+	}
+
+	// The two paths are relative to their own roots, so the same string can mean a
+	// different folder on each side and comparing them would read a cross-root move as
+	// "the file is already there": no API call and a success for a transfer that never
+	// happened. A fid names a folder anywhere in the account, so each side resolves its
+	// own path and the folder ids are what /file/move compares.
+	srcID, err := o.fs.resolveDir(ctx, srcDir)
+	if err != nil {
+		return err
+	}
+	dstID, err := f.resolveDir(ctx, dstDir)
+	if err != nil {
+		return err
+	}
+	if srcID != dstID {
+		if err := f.client.Move(ctx, o.info.Fid, dstID); err != nil {
+			return fmt.Errorf("quark: move %q: %w", o, err)
+		}
+	}
+	return f.renameEntry(ctx, o, srcLeaf, dstLeaf)
+}
+
+// renameEntry gives the object another name in its folder, when the name changes.
+func (f *Fs) renameEntry(ctx context.Context, o *Object, from, to string) error {
+	if from == to {
+		return nil
+	}
+	if err := f.client.Rename(ctx, o.info.Fid, f.opt.Enc.FromStandardName(to)); err != nil {
+		return fmt.Errorf("quark: rename %q: %w", o, err)
+	}
+	return nil
 }
 
 // DirMove moves a directory
@@ -621,7 +631,7 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 	if err := o.fs.uploadStream(ctx, o.remote, size, fs.MimeType(ctx, src), in); err != nil {
 		return err
 	}
-	if err := o.fs.client.Delete(ctx, oldFid); err != nil {
+	if err := o.fs.client.Delete(ctx, oldFid); err != nil && !api.IsAlreadyGone(err) {
 		return fmt.Errorf("quark: delete old version of %q: %w", o.remote, err)
 	}
 	o.fs.purgeDirs()

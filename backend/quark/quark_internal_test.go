@@ -325,7 +325,7 @@ func TestUploadCommitDedupeVisible(t *testing.T) {
 	pre, err := f.client.UploadPre(ctx, "dup.bin", "0", 12, "text/plain")
 	require.NoError(t, err)
 
-	require.NoError(t, f.uploadCommit(ctx, "dup.bin", pre, "d41d8cd98f00b204e9800998ecf8427e", "da39a3ee5e6b4b0d3255bfef95601890afd80709", []string{"etag1"}))
+	require.NoError(t, f.uploadCommit(ctx, "dup.bin", 12, pre, "d41d8cd98f00b204e9800998ecf8427e", "da39a3ee5e6b4b0d3255bfef95601890afd80709", []string{"etag1"}))
 
 	o, err := f.NewObject(ctx, "dup.bin")
 	require.NoError(t, err, "object must be findable immediately after an instant-deduped commit")
@@ -547,7 +547,7 @@ func TestPumpUploadsInOrder(t *testing.T) {
 	}
 	wantMD5 := md5.Sum(sequential)
 
-	w := newChunkWriter(nil, "x.bin", api.UpPreResp{}, "", false, parts)
+	w := newChunkWriter(nil, "x.bin", 12, api.UpPreResp{}, "", false, parts)
 	var mu sync.Mutex
 	var order []int
 	w.upload = func(ctx context.Context, idx int, buf []byte) (string, error) {
@@ -582,7 +582,7 @@ func TestPumpUploadsInOrder(t *testing.T) {
 // blocks until the missing head arrives and drains.
 func TestPumpBoundDrains(t *testing.T) {
 	const parts = 10
-	w := newChunkWriter(nil, "x.bin", api.UpPreResp{}, "", false, parts)
+	w := newChunkWriter(nil, "x.bin", 12, api.UpPreResp{}, "", false, parts)
 	var mu sync.Mutex
 	var order []int
 	w.upload = func(ctx context.Context, idx int, buf []byte) (string, error) {
@@ -621,7 +621,7 @@ func TestPumpBoundDrains(t *testing.T) {
 // waiters with an error instead of hanging them.
 func TestPumpFailureWakes(t *testing.T) {
 	const parts = 10
-	w := newChunkWriter(nil, "x.bin", api.UpPreResp{}, "", false, parts)
+	w := newChunkWriter(nil, "x.bin", 12, api.UpPreResp{}, "", false, parts)
 	w.upload = func(ctx context.Context, idx int, buf []byte) (string, error) {
 		if idx == 0 {
 			return "", fmt.Errorf("boom")

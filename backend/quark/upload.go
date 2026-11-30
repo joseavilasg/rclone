@@ -11,6 +11,8 @@ import (
 	"hash"
 	"io"
 	"os"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,7 +48,7 @@ func (f *Fs) uploadPartRetry(ctx context.Context, pre api.UpPreResp, mimeType st
 // driver's instant-dedupe path. Both paths wait the ported visibility throttle
 // before returning: the entry is created asynchronously server-side and rclone
 // looks the object up immediately after the upload.
-func (f *Fs) uploadCommit(ctx context.Context, remote string, pre api.UpPreResp, md5Sum, sha1Sum string, etags []string) error {
+func (f *Fs) uploadCommit(ctx context.Context, remote string, size int64, pre api.UpPreResp, md5Sum, sha1Sum string, etags []string) error {
 	finished, created, err := f.client.UploadHash(ctx, pre, md5Sum, sha1Sum)
 	if err != nil {
 		return err
@@ -55,7 +57,7 @@ func (f *Fs) uploadCommit(ctx context.Context, remote string, pre api.UpPreResp,
 		fs.Debugf(pre.Data.TaskId, "quark: content already present, instant-deduped")
 		// ported throttle: the server needs a moment before the entry is visible
 		time.Sleep(time.Second)
-		return f.settleName(ctx, remote, created)
+		return f.settleName(ctx, remote, size, created)
 	}
 	if err := f.client.UploadCommit(ctx, pre, etags); err != nil {
 		return fmt.Errorf("quark: upload commit: %w", err)
@@ -65,40 +67,76 @@ func (f *Fs) uploadCommit(ctx context.Context, remote string, pre api.UpPreResp,
 	}
 	// ported throttle: the server needs a moment before the entry is visible
 	time.Sleep(time.Second)
-	return nil
+	return f.settleName(ctx, remote, size, "")
 }
 
-// settleName makes remote point at the entry an instant upload created. Quark names a
-// new entry with a suffix when the name is taken, so a replacement would otherwise keep
-// the previous file and leave the committed one beside it as "name(1)".
+// settleName makes remote hold the entry an upload created. Quark stores it with a suffix
+// when the name was taken, and moves the previous entry to the trash, so the name the
+// caller asked for ends up free while the bytes sit beside it as "name(1)".
 //
-// The bytes are already committed when this runs, so removing the previous entry cannot
-// lose data: at worst the committed one keeps its suffixed name until the next attempt.
-func (f *Fs) settleName(ctx context.Context, remote, created string) error {
-	if created == "" {
+// created is the fid an instant upload returned, or empty when the bytes were uploaded.
+// Everything here runs after the bytes are committed, so no failure can lose an upload.
+func (f *Fs) settleName(ctx context.Context, remote string, size int64, created string) error {
+	current, err := f.NewObject(ctx, remote)
+	settled := err == nil && current.Size() == size
+	if settled && created == "" {
 		return nil
 	}
-
-	current, err := f.NewObject(ctx, remote)
-	if err != nil {
-		if errors.Is(err, fs.ErrorObjectNotFound) {
-			return nil
-		}
+	if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
 		return err
 	}
-	ours, ok := current.(*Object)
-	if !ok || ours.info.Fid == created {
+
+	ours := created
+	if ours == "" {
+		ours = f.suffixedFid(ctx, remote, size)
+	}
+	if ours == "" || (settled && ours == currentID(current)) {
 		return nil
 	}
 
-	if err := current.Remove(ctx); err != nil {
-		return fmt.Errorf("quark: remove the previous %q: %w", remote, err)
+	if err == nil && ours != currentID(current) {
+		if err := current.Remove(ctx); err != nil && !api.IsAlreadyGone(err) {
+			return fmt.Errorf("quark: remove the previous %q: %w", remote, err)
+		}
 	}
+
 	_, leaf := splitRemote(remote)
-	if err := f.client.Rename(ctx, created, leaf); err != nil {
+	if err := f.client.Rename(ctx, ours, leaf); err != nil {
 		return fmt.Errorf("quark: name the committed %q: %w", remote, err)
 	}
 	return nil
+}
+
+// currentID returns the fid of an object, or an empty string for anything else.
+func currentID(object fs.Object) string {
+	ours, ok := object.(*Object)
+	if !ok {
+		return ""
+	}
+	return ours.info.Fid
+}
+
+// suffixedFid finds the entry an upload created beside a name that was taken: a sibling
+// called "name(n)ext" that holds the size just written.
+func (f *Fs) suffixedFid(ctx context.Context, remote string, size int64) string {
+	dir, leaf := splitRemote(remote)
+	entries, err := f.List(ctx, dir)
+	if err != nil {
+		fs.Debugf(remote, "quark: cannot look for the committed entry: %v", err)
+		return ""
+	}
+
+	stem := strings.TrimSuffix(leaf, path.Ext(leaf))
+	suffix := path.Ext(leaf)
+	for _, entry := range entries {
+		name := path.Base(entry.Remote())
+		object, ok := entry.(fs.Object)
+		if !ok || object.Size() != size || !strings.HasPrefix(name, stem+"(") || !strings.HasSuffix(name, ")"+suffix) {
+			continue
+		}
+		return currentID(object)
+	}
+	return ""
 }
 
 // sourceHashes returns the md5 and sha1 of the source object when it can
@@ -178,17 +216,17 @@ func (f *Fs) uploadStream(ctx context.Context, remote string, size int64, format
 	if err != nil {
 		return err
 	}
-	return f.uploadPartsAndCommit(ctx, remote, pre, formatType, size, in)
+	return f.uploadPartsAndCommit(ctx, remote, size, pre, formatType, in)
 }
 
 // uploadPartsAndCommit streams size bytes from in as parts of the pre upload
 // task, hashing inline as they stream, and commits the completed upload.
-func (f *Fs) uploadPartsAndCommit(ctx context.Context, remote string, pre api.UpPreResp, formatType string, size int64, in io.Reader) error {
+func (f *Fs) uploadPartsAndCommit(ctx context.Context, remote string, size int64, pre api.UpPreResp, formatType string, in io.Reader) error {
 	partSize := int64(pre.Metadata.PartSize)
 	if partSize <= 0 {
 		return fmt.Errorf("quark: pre response has bad part size %d", pre.Metadata.PartSize)
 	}
-	w := newChunkWriter(f, remote, pre, formatType, false, numPartsFor(size, partSize))
+	w := newChunkWriter(f, remote, size, pre, formatType, false, numPartsFor(size, partSize))
 	if size > 0 {
 		etags, err := w.uploadParts(ctx, size, partSize, in)
 		if err != nil {
@@ -196,7 +234,7 @@ func (f *Fs) uploadPartsAndCommit(ctx context.Context, remote string, pre api.Up
 		}
 		fs.Debugf(remote, "quark: uploaded %d parts (%d bytes)", len(etags), size)
 	}
-	return f.uploadCommit(ctx, remote, pre, w.sumMD5(), w.sumSHA1(), w.etags)
+	return f.uploadCommit(ctx, remote, size, pre, w.sumMD5(), w.sumSHA1(), w.etags)
 }
 
 // Put uploads the object to the remote. When the source can provide both hashes
@@ -221,12 +259,12 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 		// the entry was created by the instant-dedupe response; the visibility
 		// throttle makes it findable right away on the lookup below.
 		time.Sleep(time.Second)
-		if err := f.settleName(ctx, remote, created); err != nil {
+		if err := f.settleName(ctx, remote, src.Size(), created); err != nil {
 			return nil, err
 		}
 		return f.NewObject(ctx, remote)
 	}
-	if err := f.uploadPartsAndCommit(ctx, remote, pre, formatType, size, in); err != nil {
+	if err := f.uploadPartsAndCommit(ctx, remote, size, pre, formatType, in); err != nil {
 		return nil, fmt.Errorf("quark: upload commit %q: %w", remote, err)
 	}
 	return f.NewObject(ctx, remote)
@@ -263,6 +301,7 @@ func (f *Fs) PutStream(ctx context.Context, in io.Reader, src fs.ObjectInfo, opt
 type chunkWriter struct {
 	f        *Fs
 	remote   string
+	size     int64
 	pre      api.UpPreResp
 	mimeType string
 	deduped  bool   // content already exists: chunks are consumed and discarded
@@ -290,7 +329,7 @@ const maxBufferedParts = 8
 
 // newChunkWriter builds a writer for numParts parts, sizing the etag and
 // body tables and arming the hash turnstile.
-func newChunkWriter(f *Fs, remote string, pre api.UpPreResp, mimeType string, deduped bool, numParts int) *chunkWriter {
+func newChunkWriter(f *Fs, remote string, size int64, pre api.UpPreResp, mimeType string, deduped bool, numParts int) *chunkWriter {
 	w := &chunkWriter{
 		f:        f,
 		remote:   remote,
@@ -346,11 +385,11 @@ func (f *Fs) OpenChunkWriter(ctx context.Context, remote string, src fs.ObjectIn
 		// The entry exists already; the core skips the transfer, so the name must point
 		// at it before the writer reports so.
 		time.Sleep(time.Second)
-		if err := f.settleName(ctx, remote, created); err != nil {
+		if err := f.settleName(ctx, remote, src.Size(), created); err != nil {
 			return fs.ChunkWriterInfo{}, nil, err
 		}
 	}
-	w := newChunkWriter(f, remote, pre, formatType, deduped, numPartsFor(src.Size(), partSize))
+	w := newChunkWriter(f, remote, src.Size(), pre, formatType, deduped, numPartsFor(src.Size(), partSize))
 	w.created = created
 	return fs.ChunkWriterInfo{
 		ChunkSize:   partSize,
@@ -501,7 +540,7 @@ func (w *chunkWriter) Close(ctx context.Context) error {
 		time.Sleep(time.Second)
 		return nil
 	}
-	return w.f.uploadCommit(ctx, w.remote, w.pre, w.sumMD5(), w.sumSHA1(), w.etags)
+	return w.f.uploadCommit(ctx, w.remote, w.size, w.pre, w.sumMD5(), w.sumSHA1(), w.etags)
 }
 
 // Abort discards the upload. The orphaned OSS parts are cleaned up by the
