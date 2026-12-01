@@ -111,7 +111,7 @@ func (f *Fs) settleName(ctx context.Context, remote string, size int64, created 
 			return err
 		}
 	}
-	if err := f.client.Rename(ctx, ours, leaf); err != nil {
+	if err := f.renameCommitted(ctx, ours, name); err != nil {
 		return fmt.Errorf("quark: name the committed %q: %w", remote, err)
 	}
 	f.placeObject(ctx, remote, ours, size)

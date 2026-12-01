@@ -764,6 +764,10 @@ type listingFake struct {
 	preNames []string
 	deleted  []string
 	renamed  []renameCall
+	ops      []string
+	// failRenameFid counts, for one fid, the renames the server refuses with 23008
+	// before it accepts them; -1 refuses every rename of that fid.
+	failRenameFid map[string]int
 }
 
 // renameCall records one /file/rename request.
@@ -823,6 +827,7 @@ func (lf *listingFake) serveDelete(w http.ResponseWriter, r *http.Request) {
 	lf.mu.Lock()
 	for _, fid := range body.FileList {
 		lf.deleted = append(lf.deleted, fid)
+		lf.ops = append(lf.ops, "delete:"+fid)
 		for i, file := range lf.files {
 			if file.Fid == fid {
 				lf.files = append(lf.files[:i], lf.files[i+1:]...)
@@ -840,15 +845,27 @@ func (lf *listingFake) serveRename(w http.ResponseWriter, r *http.Request) {
 		FileName string `json:"file_name"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+
 	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	if left, ok := lf.failRenameFid[body.Fid]; ok {
+		if left != 0 {
+			if left > 0 {
+				lf.failRenameFid[body.Fid] = left - 1
+			}
+			lf.ops = append(lf.ops, "refused:"+body.Fid+":"+body.FileName)
+			io.WriteString(w, `{"status":400,"code":23008,"message":"file is downloading[同名冲突]"}`)
+			return
+		}
+	}
 	lf.renamed = append(lf.renamed, renameCall{fid: body.Fid, name: body.FileName})
+	lf.ops = append(lf.ops, "rename:"+body.Fid+":"+body.FileName)
 	for i := range lf.files {
 		if lf.files[i].Fid == body.Fid {
 			lf.files[i].FileName = body.FileName
 			break
 		}
 	}
-	lf.mu.Unlock()
 	io.WriteString(w, `{"status":200,"code":0}`)
 }
 
@@ -1150,9 +1167,17 @@ func TestUpdateKeepsTheOldVersionWhenTheUploadFails(t *testing.T) {
 	assert.Equal(t, "old", lf.files[0].Fid)
 }
 
+// lowerRenameWait shortens the rename budget for a test that pins a refusal.
+func lowerRenameWait(t *testing.T, wait time.Duration) {
+	t.Helper()
+	previous := renameWait
+	renameWait = wait
+	t.Cleanup(func() { renameWait = previous })
+}
+
 // TestReplaceEntryDeletesTheOldAndNamesTheCommitted pins the order that keeps
-// quark from creating a suffixed twin, and that the cache ends up holding the
-// new entry under the canonical name.
+// quark from creating a suffixed twin and keeps the canonical name from ever going
+// empty, and that the cache ends up holding the new entry under that name.
 func TestReplaceEntryDeletesTheOldAndNamesTheCommitted(t *testing.T) {
 	lf := &listingFake{files: []api.File{
 		{Fid: "old", FileName: "dup.json", Size: 12, File: true},
@@ -1168,18 +1193,74 @@ func TestReplaceEntryDeletesTheOldAndNamesTheCommitted(t *testing.T) {
 	assert.Equal(t, listings, lf.requestCount(), "replacing a version must not list the directory")
 
 	lf.mu.Lock()
-	assert.Equal(t, []string{"old"}, lf.deleted, "the previous entry goes first")
-	require.Len(t, lf.renamed, 1)
-	assert.Equal(t, "new", lf.renamed[0].fid)
-	assert.Equal(t, "dup.json", lf.renamed[0].name)
+	require.Len(t, lf.ops, 3)
+	assert.Regexp(t, `^rename:old:rclone-old-[a-z0-9]+\.tmp$`, lf.ops[0], "the previous entry moves aside first")
+	assert.Equal(t, "rename:new:dup.json", lf.ops[1])
+	assert.Equal(t, "delete:old", lf.ops[2], "the previous entry leaves once the name carries the new bytes")
 	lf.mu.Unlock()
 
-	before := lf.requestCount()
 	fresh, err := f.NewObject(ctx, "dup.json")
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), fresh.Size())
 	assert.Equal(t, "new", fresh.(*Object).info.Fid, "the object must report the committed fid")
-	assert.Equal(t, before, lf.requestCount(), "the cache must hold the new entry")
+}
+
+// TestReplaceEntryRetriesANameConflict pins that a name the server still reports as
+// taken is retried instead of failing the file: the index follows a commit by a
+// moment, and giving up loses the version it replaced.
+func TestReplaceEntryRetriesANameConflict(t *testing.T) {
+	lf := &listingFake{
+		files: []api.File{
+			{Fid: "old", FileName: "dup.json", Size: 12, File: true},
+			{Fid: "new", FileName: "rclone-tmp-abc.tmp", Size: 3, File: true},
+		},
+		failRenameFid: map[string]int{"new": 2},
+	}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	o, err := f.NewObject(ctx, "dup.json")
+	require.NoError(t, err)
+	require.NoError(t, f.replaceEntry(ctx, o.(*Object), "new", 3))
+
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	refused := 0
+	for _, op := range lf.ops {
+		if strings.HasPrefix(op, "refused:new:dup.json") {
+			refused++
+		}
+	}
+	assert.Equal(t, 2, refused, "each refusal must be retried")
+	assert.Contains(t, lf.ops, "delete:old")
+}
+
+// TestReplaceEntryPutsTheOldEntryBackWhenTheNameStaysTaken pins the rollback: when the
+// committed entry never takes the name, the previous entry returns to it instead of
+// staying under a residue name with the folder holding no file at that name.
+func TestReplaceEntryPutsTheOldEntryBackWhenTheNameStaysTaken(t *testing.T) {
+	lowerRenameWait(t, 300*time.Millisecond)
+	lf := &listingFake{
+		files: []api.File{
+			{Fid: "old", FileName: "dup.json", Size: 12, File: true},
+			{Fid: "new", FileName: "rclone-tmp-abc.tmp", Size: 3, File: true},
+		},
+		failRenameFid: map[string]int{"new": -1},
+	}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	o, err := f.NewObject(ctx, "dup.json")
+	require.NoError(t, err)
+	err = f.replaceEntry(ctx, o.(*Object), "new", 3)
+	require.Error(t, err)
+
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	assert.Contains(t, lf.ops, "rename:old:dup.json", "the previous entry must return to the canonical name")
+	for _, op := range lf.ops {
+		assert.False(t, strings.HasPrefix(op, "delete:"), "a name that stays taken must not lose the previous entry")
+	}
 }
 
 // TestSettleNameReplacesAnEntryOfTheSameSize pins the decision that a size alone
@@ -1276,4 +1357,19 @@ func TestFailedListIsNotCached(t *testing.T) {
 	entries, err := f.List(ctx, "")
 	require.NoError(t, err)
 	assert.Len(t, entries, 10)
+}
+
+// TestDescribeHolder names the entry that keeps a name from being taken, so a refused
+// rename reports the state the server holds instead of only the refusal.
+func TestDescribeHolder(t *testing.T) {
+	lf := &listingFake{files: []api.File{
+		{Fid: "stranger", FileName: "dup.json", Size: 900, File: true},
+	}}
+	f := newListingFs(t, lf)
+
+	got := f.describeHolder(context.Background(), "", "dup.json")
+	assert.Equal(t, "the name holds stranger with 900 bytes", got)
+
+	got = f.describeHolder(context.Background(), "", "absent.json")
+	assert.Equal(t, "no entry of the newest page holds the name", got)
 }

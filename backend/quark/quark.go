@@ -63,7 +63,16 @@ const (
 
 	// visibilityPoll is the interval between two listing probes of that wait.
 	visibilityPoll = 200 * time.Millisecond
+
+	// renameBackoffCap is the longest pause between two rename attempts, so a wait for
+	// the index costs a handful of requests instead of one for each probe.
+	renameBackoffCap = 2 * time.Second
 )
+
+// renameWait bounds how long a rename waits for the entry it names to settle, or
+// for the entry that holds the name to leave. Both follow a commit by a moment, and
+// a test lowers it to keep a refusal short.
+var renameWait = 20 * time.Second
 
 // Register with Fs
 func init() {
@@ -964,31 +973,71 @@ func tempRemote(remote string) string {
 }
 
 // replaceEntry gives remote the bytes an upload committed under a temporary name,
-// whose fid the server named. The previous entry goes first: quark keeps an upload
-// beside a taken name instead of replacing it, so the canonical name has to be free
-// before the rename.
+// whose fid the server named. The previous entry moves aside first: quark refuses a
+// name that an entry still holds, and leaves the name empty when that entry is
+// removed, so removing it before the rename would lose the file if the rename then
+// failed. The moved-aside entry is removed once remote carries the new bytes, and
+// put back if that rename fails.
 func (f *Fs) replaceEntry(ctx context.Context, o *Object, fid string, size int64) error {
 	canonical := o.remote
-	if err := f.client.Delete(ctx, o.info.Fid); err != nil && !api.IsAlreadyGone(err) {
-		return fmt.Errorf("quark: delete old version of %q: %w", canonical, err)
+	dir, leaf := splitRemote(canonical)
+	name := f.opt.Enc.FromStandardName(leaf)
+	aside := trashName()
+
+	if err := f.renameCommitted(ctx, o.info.Fid, aside); err != nil {
+		return fmt.Errorf("quark: move the previous %q aside: %w", canonical, err)
+	}
+	if err := f.renameCommitted(ctx, fid, name); err != nil {
+		if back := f.renameCommitted(ctx, o.info.Fid, name); back != nil {
+			return fmt.Errorf("quark: name the committed %q: %w; the previous entry stays under %q", canonical, err, aside)
+		}
+		return fmt.Errorf("quark: name the committed %q: %w; %s", canonical, err, f.describeHolder(ctx, dir, name))
 	}
 	f.forgetObject(ctx, o)
-	_, leaf := splitRemote(canonical)
-	if err := f.renameCommitted(ctx, fid, leaf); err != nil {
-		return fmt.Errorf("quark: name the committed %q: %w", canonical, err)
+	if err := f.client.Delete(ctx, o.info.Fid); err != nil && !api.IsAlreadyGone(err) {
+		fs.Debugf(canonical, "quark: the replaced entry stays under %q: %v", aside, err)
 	}
 	f.placeObject(ctx, canonical, fid, size)
 	o.info.Fid = fid
 	o.info.Size = size
-	o.info.FileName = leaf
+	o.info.FileName = name
 	o.info.UpdatedAt = time.Now().UnixMilli()
 	return nil
 }
 
-// renameCommitted gives a fid a name, retrying while the server finishes indexing
-// the entry an upload created a moment ago.
+// trashName returns the name an entry is moved to while it waits to be removed.
+// The extension marks it as residue, which a reader of a day folder skips.
+func trashName() string {
+	return "rclone-old-" + random.String(12) + ".tmp"
+}
+
+// describeHolder reports which entry the server says holds a name a rename could not
+// take. The fid and the size separate a name still held by the entry the replacement
+// moved away from one an outside writer took.
+func (f *Fs) describeHolder(ctx context.Context, dir, name string) string {
+	dirID, err := f.resolveDir(ctx, dir)
+	if err != nil {
+		return "the name could not be read back"
+	}
+	page, _, err := f.client.ListPage(ctx, dirID, 1, lookupPageSize)
+	if err != nil {
+		return fmt.Sprintf("the name could not be read back: %v", err)
+	}
+	holder, held := findFile(page, name)
+	if !held {
+		return "no entry of the newest page holds the name"
+	}
+	return fmt.Sprintf("the name holds %s with %d bytes", holder.Fid, holder.Size)
+}
+
+// renameCommitted gives a fid a name, retrying while the server finishes committing
+// the entry it names or the removal of the entry that held it. quark reports a name
+// still in use with codeNameConflict, which clears once the index catches up, so the
+// retry backs off up to renameWait instead of spending the same interval on every
+// attempt.
 func (f *Fs) renameCommitted(ctx context.Context, fid, name string) error {
-	deadline := time.Now().Add(visibilityWait)
+	deadline := time.Now().Add(renameWait)
+	delay := visibilityPoll
 	for {
 		err := f.client.Rename(ctx, fid, name)
 		if err == nil {
@@ -1000,7 +1049,10 @@ func (f *Fs) renameCommitted(ctx context.Context, fid, name string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(visibilityPoll):
+		case <-time.After(delay):
+		}
+		if delay < renameBackoffCap {
+			delay *= 2
 		}
 	}
 }
