@@ -445,33 +445,47 @@ func (c *Client) Download(ctx context.Context, downloadURL string, extraHeaders 
 	return c.plainGet(ctx, downloadURL, extraHeaders)
 }
 
-// GetFiles lists the children of a directory fid, following pagination
+// listPageSize is the page size asked of /file/sort. The server accepts 2000
+// entries per page and rejects 5000 with code 14001 (Bad Parameter), so a
+// directory of thousands of entries costs one request per two thousand.
+const listPageSize = 2000
+
+// ListPage returns one page of a directory listing, newest first, together with
+// the number of entries the directory holds. The page holds at most size
+// entries; the server may answer with fewer.
+func (c *Client) ListPage(ctx context.Context, parent string, page, size int) ([]File, int, error) {
+	params := url.Values{}
+	params.Set("pdir_fid", parent)
+	params.Set("_size", fmt.Sprintf("%d", size))
+	params.Set("_page", fmt.Sprintf("%d", page))
+	params.Set("_fetch_total", "1")
+	params.Set("fetch_all_file", "1")
+	params.Set("fetch_risk_file_name", "1")
+	var resp SortResp
+	if err := c.Do(ctx, http.MethodGet, "/file/sort", params, nil, &resp); err != nil {
+		return nil, 0, err
+	}
+	for i := range resp.Data.List {
+		resp.Data.List[i].FileName = html.UnescapeString(resp.Data.List[i].FileName)
+	}
+	return resp.Data.List, resp.Metadata.Total, nil
+}
+
+// GetFiles returns every entry of a directory.
 func (c *Client) GetFiles(ctx context.Context, parent string) ([]File, error) {
 	files := make([]File, 0)
-	page := 1
-	size := 100
-	for {
-		params := url.Values{}
-		params.Set("pdir_fid", parent)
-		params.Set("_size", fmt.Sprintf("%d", size))
-		params.Set("_page", fmt.Sprintf("%d", page))
-		params.Set("_fetch_total", "1")
-		params.Set("fetch_all_file", "1")
-		params.Set("fetch_risk_file_name", "1")
-		var resp SortResp
-		if err := c.Do(ctx, http.MethodGet, "/file/sort", params, nil, &resp); err != nil {
+	for page := 1; ; page++ {
+		list, total, err := c.ListPage(ctx, parent, page, listPageSize)
+		if err != nil {
 			return nil, err
 		}
-		for i := range resp.Data.List {
-			resp.Data.List[i].FileName = html.UnescapeString(resp.Data.List[i].FileName)
+		files = append(files, list...)
+		// Advance by what arrived: the server caps a page below the size asked
+		// for when it likes, so a page shorter than the total is not the last.
+		if len(list) == 0 || len(files) >= total {
+			return files, nil
 		}
-		files = append(files, resp.Data.List...)
-		if page*size >= resp.Metadata.Total {
-			break
-		}
-		page++
 	}
-	return files, nil
 }
 
 // DownloadURL returns a signed download URL for a fid, reusing any still-valid
@@ -479,24 +493,62 @@ func (c *Client) GetFiles(ctx context.Context, parent string) ([]File, error) {
 // single signature. A shared URL matters for throughput: quark's CDN throttles
 // fresh URLs until they have been used a few times.
 func (c *Client) DownloadURL(ctx context.Context, fid string) (string, error) {
-	c.dlMu.Lock()
-	if e, ok := c.dlURLs[fid]; ok && time.Now().Before(e.expires) {
-		url := e.url
-		c.dlMu.Unlock()
+	if url, ok := c.CachedDownloadURL(fid); ok {
 		return url, nil
 	}
-	c.dlMu.Unlock()
-	url, err := c.signDownloadURL(ctx, fid)
+	urls, err := c.DownloadURLs(ctx, []string{fid})
 	if err != nil {
 		return "", err
 	}
-	c.dlMu.Lock()
-	if c.dlURLs == nil {
-		c.dlURLs = map[string]downloadURLEntry{}
+	url := urls[fid]
+	if url == "" {
+		return "", fmt.Errorf("quark: no download url for fid %q", fid)
 	}
-	c.dlURLs[fid] = downloadURLEntry{url: url, expires: time.Now().Add(downloadURLTTL)}
-	c.dlMu.Unlock()
 	return url, nil
+}
+
+// DownloadURLs signs download URLs for several fids in one request and caches
+// each one. The server answers one entry per fid it still holds, in the order of
+// the request, so a batch holding a fid that is gone maps to nothing and the
+// caller has to ask again.
+func (c *Client) DownloadURLs(ctx context.Context, fids []string) (map[string]string, error) {
+	body := map[string]interface{}{"fids": fids}
+	var resp DownResp
+	if err := c.Do(ctx, http.MethodPost, "/file/download", nil, body, &resp); err != nil {
+		return nil, err
+	}
+	urls := make(map[string]string, len(resp.Data))
+	if len(resp.Data) == len(fids) {
+		// The server answers one entry per fid, in the order of the request.
+		for i, data := range resp.Data {
+			if data.DownloadUrl != "" {
+				urls[fids[i]] = data.DownloadUrl
+			}
+		}
+	}
+	if len(urls) > 0 {
+		expires := time.Now().Add(downloadURLTTL)
+		c.dlMu.Lock()
+		if c.dlURLs == nil {
+			c.dlURLs = map[string]downloadURLEntry{}
+		}
+		for fid, url := range urls {
+			c.dlURLs[fid] = downloadURLEntry{url: url, expires: expires}
+		}
+		c.dlMu.Unlock()
+	}
+	return urls, nil
+}
+
+// CachedDownloadURL returns the signed URL kept for fid while it is still valid.
+func (c *Client) CachedDownloadURL(fid string) (string, bool) {
+	c.dlMu.Lock()
+	defer c.dlMu.Unlock()
+	e, ok := c.dlURLs[fid]
+	if !ok || time.Now().After(e.expires) {
+		return "", false
+	}
+	return e.url, true
 }
 
 // DropDownloadURL invalidates a cached signed URL so the next request signs a
@@ -506,19 +558,6 @@ func (c *Client) DropDownloadURL(fid string) {
 	c.dlMu.Lock()
 	delete(c.dlURLs, fid)
 	c.dlMu.Unlock()
-}
-
-// signDownloadURL asks quark for a fresh signed download URL for a fid.
-func (c *Client) signDownloadURL(ctx context.Context, fid string) (string, error) {
-	body := map[string]interface{}{"fids": []string{fid}}
-	var resp DownResp
-	if err := c.Do(ctx, http.MethodPost, "/file/download", nil, body, &resp); err != nil {
-		return "", err
-	}
-	if len(resp.Data) == 0 || resp.Data[0].DownloadUrl == "" {
-		return "", fmt.Errorf("quark: no download url for fid %q", fid)
-	}
-	return resp.Data[0].DownloadUrl, nil
 }
 
 // MakeDir creates a directory and returns its fid

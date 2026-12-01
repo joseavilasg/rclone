@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -741,4 +743,537 @@ func TestSourceHashesPartialMultiHashFallsBack(t *testing.T) {
 	assert.Equal(t, wantSHA1, sha1Sum)
 	assert.Equal(t, 1, src.multiN, "MultiHash is tried once")
 	assert.Equal(t, 2, src.hashesAsked(), "the missing digests are fetched per type")
+}
+
+// listingFake serves the listing and download endpoints of one directory. It
+// counts requests so tests can pin how many the backend spends on a lookup,
+// and caps a page when cap > 0 to mimic a server that answers with fewer
+// entries than asked.
+type listingFake struct {
+	files    []api.File
+	preFail  bool
+	delay    time.Duration
+	failPage int
+
+	mu       sync.Mutex
+	cap      int
+	requests int
+	sizes    []string
+	signings int
+	batches  [][]string
+	preNames []string
+	deleted  []string
+	renamed  []renameCall
+}
+
+// renameCall records one /file/rename request.
+type renameCall struct {
+	fid  string
+	name string
+}
+
+func (lf *listingFake) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/file/sort"):
+			lf.servePage(w, r)
+		case strings.HasSuffix(r.URL.Path, "/file/download"):
+			lf.serveDownload(w, r)
+		case strings.HasSuffix(r.URL.Path, "/file/upload/pre"):
+			lf.servePre(w, r)
+		case strings.HasSuffix(r.URL.Path, "/file/delete"):
+			lf.serveDelete(w, r)
+		case strings.HasSuffix(r.URL.Path, "/file/rename"):
+			lf.serveRename(w, r)
+		case strings.HasSuffix(r.URL.Path, "/file"):
+			io.WriteString(w, `{"status":200,"code":0,"data":{"fid":"dir1"}}`)
+		case r.URL.Path == "/obj":
+			w.Header().Set("Content-Range", "bytes 0-3/4")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("data"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+}
+
+// servePre records the name of an upload task and refuses it when the test wants
+// the upload to fail.
+func (lf *listingFake) servePre(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		FileName string `json:"file_name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	lf.mu.Lock()
+	lf.preNames = append(lf.preNames, body.FileName)
+	fail := lf.preFail
+	lf.mu.Unlock()
+	if fail {
+		io.WriteString(w, `{"status":400,"code":0,"message":"upload refused"}`)
+		return
+	}
+	io.WriteString(w, `{"status":200,"code":0,"data":{"task_id":"t1","upload_id":"up1","obj_key":"o1","upload_url":"x","fid":"new","bucket":"b","auth_info":"a"},"metadata":{"part_size":4194304}}`)
+}
+
+func (lf *listingFake) serveDelete(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		FileList []string `json:"filelist"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	lf.mu.Lock()
+	for _, fid := range body.FileList {
+		lf.deleted = append(lf.deleted, fid)
+		for i, file := range lf.files {
+			if file.Fid == fid {
+				lf.files = append(lf.files[:i], lf.files[i+1:]...)
+				break
+			}
+		}
+	}
+	lf.mu.Unlock()
+	io.WriteString(w, `{"status":200,"code":0}`)
+}
+
+func (lf *listingFake) serveRename(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Fid      string `json:"fid"`
+		FileName string `json:"file_name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	lf.mu.Lock()
+	lf.renamed = append(lf.renamed, renameCall{fid: body.Fid, name: body.FileName})
+	for i := range lf.files {
+		if lf.files[i].Fid == body.Fid {
+			lf.files[i].FileName = body.FileName
+			break
+		}
+	}
+	lf.mu.Unlock()
+	io.WriteString(w, `{"status":200,"code":0}`)
+}
+
+func (lf *listingFake) servePage(w http.ResponseWriter, r *http.Request) {
+	page, _ := strconv.Atoi(r.URL.Query().Get("_page"))
+	if page < 1 {
+		page = 1
+	}
+	size, _ := strconv.Atoi(r.URL.Query().Get("_size"))
+
+	lf.mu.Lock()
+	lf.requests++
+	lf.sizes = append(lf.sizes, strconv.Itoa(size))
+	if lf.cap > 0 && (size <= 0 || size > lf.cap) {
+		size = lf.cap
+	}
+	total := len(lf.files)
+	fail := lf.failPage > 0
+	if fail {
+		lf.failPage--
+	}
+	delay := lf.delay
+	lf.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if fail {
+		// 400 is not retried by the client, so one failing page is one failure.
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, `{"status":400,"code":31001,"message":"permission denied"}`)
+		return
+	}
+
+	start := (page - 1) * size
+	end := start + size
+	if start > total {
+		start = total
+	}
+	if end > total {
+		end = total
+	}
+	list, err := json.Marshal(lf.files[start:end])
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	fmt.Fprintf(w, `{"status":200,"code":0,"data":{"list":%s},"metadata":{"_size":%d,"_page":%d,"_count":%d,"_total":%d}}`,
+		list, size, page, end-start, total)
+}
+
+func (lf *listingFake) serveDownload(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Fids []string `json:"fids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	lf.mu.Lock()
+	lf.signings++
+	lf.batches = append(lf.batches, append([]string(nil), body.Fids...))
+	lf.mu.Unlock()
+
+	entries := make([]string, 0, len(body.Fids))
+	for _, fid := range body.Fids {
+		entries = append(entries, fmt.Sprintf(`{"download_url":"http://%s/obj?fid=%s"}`, r.Host, fid))
+	}
+	fmt.Fprintf(w, `{"status":200,"code":0,"data":[%s]}`, strings.Join(entries, ","))
+}
+
+func (lf *listingFake) requestCount() int {
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	return lf.requests
+}
+
+func (lf *listingFake) signingCount() int {
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	return lf.signings
+}
+
+func (lf *listingFake) lastBatch() []string {
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	if len(lf.batches) == 0 {
+		return nil
+	}
+	return lf.batches[len(lf.batches)-1]
+}
+
+// fakeFiles builds n files named f00, f01, ... with four bytes each.
+func fakeFiles(n int) []api.File {
+	files := make([]api.File, 0, n)
+	for i := 0; i < n; i++ {
+		files = append(files, api.File{
+			Fid:      fmt.Sprintf("f%02d", i),
+			FileName: fmt.Sprintf("f%02d.json", i),
+			Size:     4,
+			File:     true,
+		})
+	}
+	return files
+}
+
+// newListingFs wires an Fs to a fake listing API.
+func newListingFs(t *testing.T, lf *listingFake) *Fs {
+	t.Helper()
+	srv := httptest.NewServer(lf.handler())
+	t.Cleanup(srv.Close)
+	ctx, _ := fs.AddConfig(context.Background())
+	client := api.NewClient(ctx, srv.Client(), srv.Client(), srv.URL+"/1/clouddrive", "https://pan.quark.cn", "ucpro", "")
+	return &Fs{
+		client: client,
+		dirIDs: map[string]string{},
+		opt:    Options{RootFolderID: "0"},
+	}
+}
+
+// TestListKeepsEveryEntryWhenTheServerCapsThePage pins that pagination advances
+// by the entries the server returned, not by the size asked for: a server that
+// answers with fewer entries than requested must not truncate the listing.
+func TestListKeepsEveryEntryWhenTheServerCapsThePage(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10), cap: 3}
+	f := newListingFs(t, lf)
+
+	entries, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+	assert.Len(t, entries, 10, "every entry of the directory must be listed")
+}
+
+// TestListAsksForTheLargestPageTheServerTakes pins the page size at the largest
+// the server accepts: a day folder of thousands of entries costs one request per
+// two thousand instead of one per hundred.
+func TestListAsksForTheLargestPageTheServerTakes(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10)}
+	f := newListingFs(t, lf)
+
+	_, err := f.List(context.Background(), "")
+	require.NoError(t, err)
+
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	require.NotEmpty(t, lf.sizes)
+	assert.Equal(t, "2000", lf.sizes[0])
+}
+
+// TestNewObjectUsesTheCachedListing pins that a lookup after a listing costs no
+// request: a copy lists the destination once and then writes many files into it.
+func TestNewObjectUsesTheCachedListing(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10)}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	_, err := f.List(ctx, "")
+	require.NoError(t, err)
+	before := lf.requestCount()
+
+	o, err := f.NewObject(ctx, "f03.json")
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), o.Size())
+	assert.Equal(t, before, lf.requestCount(), "the cached listing must answer the lookup")
+}
+
+// TestRemoveKeepsTheDirectoryListing pins that a delete drops one name from the
+// listing instead of discarding it, so the rest of a directory stays cached.
+func TestRemoveKeepsTheDirectoryListing(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10)}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	_, err := f.List(ctx, "")
+	require.NoError(t, err)
+	before := lf.requestCount()
+
+	o, err := f.NewObject(ctx, "f00.json")
+	require.NoError(t, err)
+	require.NoError(t, o.Remove(ctx))
+
+	_, err = f.NewObject(ctx, "f01.json")
+	require.NoError(t, err, "a sibling must stay cached after a delete")
+	_, err = f.NewObject(ctx, "f00.json")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound, "the deleted name must leave the cache")
+	assert.Equal(t, before, lf.requestCount())
+}
+
+// TestUploadCommitReturnsAsSoonAsVisible pins that a commit does not wait a
+// fixed second: the entry is already listed, so the lookup settles at once.
+func TestUploadCommitReturnsAsSoonAsVisible(t *testing.T) {
+	f, ctx := newUploadAPIFake(t, true, nil)
+	pre, err := f.client.UploadPre(ctx, "dup.bin", "0", 12, "text/plain")
+	require.NoError(t, err)
+
+	started := time.Now()
+	require.NoError(t, f.uploadCommit(ctx, "dup.bin", 12, pre,
+		"d41d8cd98f00b204e9800998ecf8427e", "da39a3ee5e6b4b0d3255bfef95601890afd80709", []string{"etag1"}))
+	assert.Less(t, time.Since(started), 300*time.Millisecond, "a visible entry must not cost a fixed wait")
+}
+
+// TestMkdirDoesNotWaitAfterCreating pins that creating a directory returns as
+// soon as the server names it: the fid it returns is all the caller needs.
+func TestMkdirDoesNotWaitAfterCreating(t *testing.T) {
+	lf := &listingFake{}
+	f := newListingFs(t, lf)
+
+	started := time.Now()
+	require.NoError(t, f.Mkdir(context.Background(), "newdir"))
+	assert.Less(t, time.Since(started), 300*time.Millisecond)
+}
+
+// TestDownloadSignsOneBatchForConsecutiveFiles pins that the files a copy reads
+// one after another share a single signing request instead of one each.
+func TestDownloadSignsOneBatchForConsecutiveFiles(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10)}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	_, err := f.List(ctx, "")
+	require.NoError(t, err)
+
+	for _, name := range []string{"f00.json", "f01.json"} {
+		o, err := f.NewObject(ctx, name)
+		require.NoError(t, err)
+		rc, err := o.Open(ctx)
+		require.NoError(t, err)
+		_, err = io.ReadAll(rc)
+		require.NoError(t, err)
+		require.NoError(t, rc.Close())
+	}
+
+	assert.Equal(t, 1, lf.signingCount(), "consecutive files must share one signing request")
+	assert.Greater(t, len(lf.lastBatch()), 1, "the batch must carry the following files")
+}
+
+// TestPartialListingDoesNotReportNotFound pins that a page of the newest entries
+// answers for the names it holds but never claims the rest of the directory is
+// missing: an upload caches that page, and the next lookup must still reach the
+// entries below it.
+func TestPartialListingDoesNotReportNotFound(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(150)}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	f.mergeDir("0", fakeFiles(10))
+
+	o, err := f.NewObject(ctx, "f140.json")
+	require.NoError(t, err, "a name below the cached page must still be found")
+	assert.Equal(t, int64(4), o.Size())
+
+	before := lf.requestCount()
+	_, err = f.NewObject(ctx, "missing.json")
+	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+	assert.Equal(t, before, lf.requestCount(), "a complete listing must answer a miss")
+}
+
+// TestUpdateUploadsUnderATemporaryName pins that a rewrite never sends the
+// canonical name: quark stores an upload beside a taken name as "name(1)" and
+// trashes the previous entry, so the canonical one must stay free until the
+// commit.
+func TestUpdateUploadsUnderATemporaryName(t *testing.T) {
+	lf := &listingFake{
+		files:   []api.File{{Fid: "old", FileName: "dup.json", Size: 12, File: true}},
+		preFail: true,
+	}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	o, err := f.NewObject(ctx, "dup.json")
+	require.NoError(t, err)
+	err = o.Update(ctx, strings.NewReader("new"), object.NewStaticObjectInfo("dup.json", time.Now(), 3, true, nil, nil))
+	require.Error(t, err)
+
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	require.Len(t, lf.preNames, 1)
+	assert.NotEqual(t, "dup.json", lf.preNames[0], "the canonical name must stay free during the upload")
+	assert.True(t, strings.HasSuffix(lf.preNames[0], ".tmp"), lf.preNames[0])
+}
+
+// TestUpdateKeepsTheOldVersionWhenTheUploadFails pins that the previous entry is
+// deleted only after the new bytes are committed.
+func TestUpdateKeepsTheOldVersionWhenTheUploadFails(t *testing.T) {
+	lf := &listingFake{
+		files:   []api.File{{Fid: "old", FileName: "dup.json", Size: 12, File: true}},
+		preFail: true,
+	}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	o, err := f.NewObject(ctx, "dup.json")
+	require.NoError(t, err)
+	err = o.Update(ctx, strings.NewReader("new"), object.NewStaticObjectInfo("dup.json", time.Now(), 3, true, nil, nil))
+	require.Error(t, err)
+
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	assert.Empty(t, lf.deleted, "a failed upload must not remove the version it replaced")
+	assert.Len(t, lf.files, 1)
+	assert.Equal(t, "old", lf.files[0].Fid)
+}
+
+// TestReplaceEntryDeletesTheOldAndNamesTheCommitted pins the order that keeps
+// quark from creating a suffixed twin, and that the cache ends up holding the
+// new entry under the canonical name.
+func TestReplaceEntryDeletesTheOldAndNamesTheCommitted(t *testing.T) {
+	lf := &listingFake{files: []api.File{
+		{Fid: "old", FileName: "dup.json", Size: 12, File: true},
+		{Fid: "new", FileName: "rclone-tmp-abc.tmp", Size: 3, File: true},
+	}}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	o, err := f.NewObject(ctx, "dup.json")
+	require.NoError(t, err)
+	listings := lf.requestCount()
+	require.NoError(t, f.replaceEntry(ctx, o.(*Object), "new", 3))
+	assert.Equal(t, listings, lf.requestCount(), "replacing a version must not list the directory")
+
+	lf.mu.Lock()
+	assert.Equal(t, []string{"old"}, lf.deleted, "the previous entry goes first")
+	require.Len(t, lf.renamed, 1)
+	assert.Equal(t, "new", lf.renamed[0].fid)
+	assert.Equal(t, "dup.json", lf.renamed[0].name)
+	lf.mu.Unlock()
+
+	before := lf.requestCount()
+	fresh, err := f.NewObject(ctx, "dup.json")
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), fresh.Size())
+	assert.Equal(t, "new", fresh.(*Object).info.Fid, "the object must report the committed fid")
+	assert.Equal(t, before, lf.requestCount(), "the cache must hold the new entry")
+}
+
+// TestSettleNameReplacesAnEntryOfTheSameSize pins the decision that a size alone
+// cannot make: a previous version of the same length is not the committed entry, so
+// the canonical name has to be taken by the new fid. Comparing sizes only would
+// leave the old bytes in place and hide the new ones behind a suffixed name.
+func TestSettleNameReplacesAnEntryOfTheSameSize(t *testing.T) {
+	lf := &listingFake{files: []api.File{
+		{Fid: "f0", FileName: "dup.json", Size: 12, File: true},
+	}}
+	f := newListingFs(t, lf)
+
+	require.NoError(t, f.settleName(context.Background(), "dup.json", 12, "f1"))
+
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	assert.Equal(t, []string{"f0"}, lf.deleted)
+	require.Len(t, lf.renamed, 1)
+	assert.Equal(t, "f1", lf.renamed[0].fid)
+	assert.Equal(t, "dup.json", lf.renamed[0].name)
+}
+
+// TestSettleNameLeavesTheCommittedEntryAlone pins that a commit whose fid already
+// owns the name costs no delete and no rename.
+func TestSettleNameLeavesTheCommittedEntryAlone(t *testing.T) {
+	lf := &listingFake{files: []api.File{
+		{Fid: "f1", FileName: "dup.json", Size: 12, File: true},
+	}}
+	f := newListingFs(t, lf)
+
+	require.NoError(t, f.settleName(context.Background(), "dup.json", 12, "f1"))
+
+	lf.mu.Lock()
+	defer lf.mu.Unlock()
+	assert.Empty(t, lf.deleted)
+	assert.Empty(t, lf.renamed)
+}
+
+// TestConcurrentListReadsTheDirectoryOnce pins that a burst of transfers in one
+// directory costs one read of it: every caller waits for the same load instead of
+// spending its own pages.
+func TestConcurrentListReadsTheDirectoryOnce(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10), delay: 100 * time.Millisecond}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	const callers = 32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	entries := make([][]fs.DirEntry, callers)
+	errs := make([]error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			entries[i], errs[i] = f.List(ctx, "")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range errs {
+		require.NoError(t, errs[i])
+		assert.Len(t, entries[i], 10)
+	}
+	assert.Equal(t, 1, lf.requestCount(), "every caller must share one read of the directory")
+}
+
+// TestListIgnoresAPartialListing pins that a listing holding only the newest page
+// never answers List: a directory listing has to be whole.
+func TestListIgnoresAPartialListing(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10)}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	f.mergeDir("0", fakeFiles(3))
+
+	entries, err := f.List(ctx, "")
+	require.NoError(t, err)
+	assert.Len(t, entries, 10, "a partial listing must not answer a directory listing")
+}
+
+// TestFailedListIsNotCached pins that a failed read leaves the next caller free to
+// retry instead of serving an error for the rest of the cache lifetime.
+func TestFailedListIsNotCached(t *testing.T) {
+	lf := &listingFake{files: fakeFiles(10), failPage: 1}
+	f := newListingFs(t, lf)
+	ctx := context.Background()
+
+	_, err := f.List(ctx, "")
+	require.Error(t, err)
+
+	entries, err := f.List(ctx, "")
+	require.NoError(t, err)
+	assert.Len(t, entries, 10)
 }

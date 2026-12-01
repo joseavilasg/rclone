@@ -42,32 +42,34 @@ func (f *Fs) uploadPartRetry(ctx context.Context, pre api.UpPreResp, mimeType st
 	return "", lastErr
 }
 
-// uploadCommit finishes a task: registers the content hashes then commits the
-// parts. When the server already has the content (finish=true) the entry is
-// created instantly and the commit becomes a no-op, just like the reference
-// driver's instant-dedupe path. Both paths wait the ported visibility throttle
-// before returning: the entry is created asynchronously server-side and rclone
-// looks the object up immediately after the upload.
-func (f *Fs) uploadCommit(ctx context.Context, remote string, size int64, pre api.UpPreResp, md5Sum, sha1Sum string, etags []string) error {
+// commitContent registers the content hashes, commits the parts and returns the fid
+// the server created for them. It does not settle the name: the caller knows which
+// name the upload asked for.
+func (f *Fs) commitContent(ctx context.Context, pre api.UpPreResp, md5Sum, sha1Sum string, etags []string) (string, error) {
 	finished, created, err := f.client.UploadHash(ctx, pre, md5Sum, sha1Sum)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if finished {
 		fs.Debugf(pre.Data.TaskId, "quark: content already present, instant-deduped")
-		// ported throttle: the server needs a moment before the entry is visible
-		time.Sleep(time.Second)
-		return f.settleName(ctx, remote, size, created)
+		return created, nil
 	}
 	if err := f.client.UploadCommit(ctx, pre, etags); err != nil {
-		return fmt.Errorf("quark: upload commit: %w", err)
+		return "", fmt.Errorf("quark: upload commit: %w", err)
 	}
 	if err := f.client.UploadFinish(ctx, pre); err != nil {
-		return fmt.Errorf("quark: upload finish: %w", err)
+		return "", fmt.Errorf("quark: upload finish: %w", err)
 	}
-	// ported throttle: the server needs a moment before the entry is visible
-	time.Sleep(time.Second)
-	return f.settleName(ctx, remote, size, "")
+	return pre.Data.Fid, nil
+}
+
+// uploadCommit commits the parts of a task and settles the name they were sent under.
+func (f *Fs) uploadCommit(ctx context.Context, remote string, size int64, pre api.UpPreResp, md5Sum, sha1Sum string, etags []string) error {
+	fid, err := f.commitContent(ctx, pre, md5Sum, sha1Sum, etags)
+	if err != nil {
+		return err
+	}
+	return f.settleName(ctx, remote, size, fid)
 }
 
 // settleName makes remote hold the entry an upload created. Quark stores it with a suffix
@@ -75,66 +77,138 @@ func (f *Fs) uploadCommit(ctx context.Context, remote string, size int64, pre ap
 // caller asked for ends up free while the bytes sit beside it as "name(1)".
 //
 // created is the fid an instant upload returned, or empty when the bytes were uploaded.
-// Everything here runs after the bytes are committed, so no failure can lose an upload.
+// The entry appears in the listing a moment after the commit, so the lookup is repeated
+// for a short while instead of waiting a fixed second before the first one. Everything
+// here runs after the bytes are committed, so no failure can lose an upload.
 func (f *Fs) settleName(ctx context.Context, remote string, size int64, created string) error {
-	current, err := f.NewObject(ctx, remote)
-	settled := err == nil && current.Size() == size
-	if settled && created == "" {
+	dir, leaf := splitRemote(remote)
+	dirID, err := f.resolveDir(ctx, dir)
+	if errors.Is(err, fs.ErrorDirNotFound) {
 		return nil
 	}
-	if err != nil && !errors.Is(err, fs.ErrorObjectNotFound) {
+	if err != nil {
+		return err
+	}
+	name := f.opt.Enc.FromStandardName(leaf)
+	page, err := f.waitListing(ctx, dirID, name, size, created)
+	if err != nil {
 		return err
 	}
 
-	ours := created
-	if ours == "" {
-		ours = f.suffixedFid(ctx, remote, size)
-	}
-	if ours == "" || (settled && ours == currentID(current)) {
+	current, held := findFile(page, name)
+	if held && current.Size == size && (created == "" || created == current.Fid) {
 		return nil
 	}
-
-	if err == nil && ours != currentID(current) {
-		if err := current.Remove(ctx); err != nil && !api.IsAlreadyGone(err) {
-			return fmt.Errorf("quark: remove the previous %q: %w", remote, err)
+	ours, err := f.findCommitted(ctx, dirID, name, size, created, page)
+	if err != nil {
+		return err
+	}
+	if ours == "" {
+		return nil
+	}
+	if held && current.Fid != ours {
+		if err := f.dropEntry(ctx, dirID, remote, current); err != nil {
+			return err
 		}
 	}
-
-	_, leaf := splitRemote(remote)
 	if err := f.client.Rename(ctx, ours, leaf); err != nil {
 		return fmt.Errorf("quark: name the committed %q: %w", remote, err)
 	}
+	f.placeObject(ctx, remote, ours, size)
 	return nil
 }
 
-// currentID returns the fid of an object, or an empty string for anything else.
-func currentID(object fs.Object) string {
-	ours, ok := object.(*Object)
-	if !ok {
-		return ""
+// findCommitted returns the fid of the entry an upload created: the fid the server
+// named for it, or a suffixed sibling holding size bytes. Only the instant-dedupe
+// answer leaves the fid unknown, and then the newest page answers the common case
+// while a directory written by many concurrent transfers needs the whole listing,
+// because the entry can sit below a hundred newer ones.
+func (f *Fs) findCommitted(ctx context.Context, dirID, name string, size int64, created string, page []api.File) (string, error) {
+	if created != "" {
+		return created, nil
 	}
-	return ours.info.Fid
+	if fid := findSuffixed(page, name, size); fid != "" {
+		return fid, nil
+	}
+	files, err := f.listDir(ctx, dirID)
+	if err != nil {
+		return "", err
+	}
+	return findSuffixed(files, name, size), nil
 }
 
-// suffixedFid finds the entry an upload created beside a name that was taken: a sibling
-// called "name(n)ext" that holds the size just written.
-func (f *Fs) suffixedFid(ctx context.Context, remote string, size int64) string {
-	dir, leaf := splitRemote(remote)
-	entries, err := f.List(ctx, dir)
-	if err != nil {
-		fs.Debugf(remote, "quark: cannot look for the committed entry: %v", err)
-		return ""
+// waitListing returns the first page of a directory once it shows the entry an upload
+// created, and the last page read when the wait runs out.
+func (f *Fs) waitListing(ctx context.Context, dirID, name string, size int64, created string) ([]api.File, error) {
+	deadline := time.Now().Add(visibilityWait)
+	for {
+		page, _, err := f.client.ListPage(ctx, dirID, 1, lookupPageSize)
+		if err != nil {
+			return nil, err
+		}
+		f.mergeDir(dirID, page)
+		if entrySettled(page, name, size, created) || time.Now().After(deadline) {
+			return page, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(visibilityPoll):
+		}
 	}
+}
 
-	stem := strings.TrimSuffix(leaf, path.Ext(leaf))
-	suffix := path.Ext(leaf)
-	for _, entry := range entries {
-		name := path.Base(entry.Remote())
-		object, ok := entry.(fs.Object)
-		if !ok || object.Size() != size || !strings.HasPrefix(name, stem+"(") || !strings.HasSuffix(name, ")"+suffix) {
+// entrySettled reports whether a page shows the bytes an upload committed: the name
+// holding size bytes, or the fid an instant upload created.
+func entrySettled(page []api.File, name string, size int64, created string) bool {
+	if created != "" {
+		if _, found := findFid(page, created); found {
+			return true
+		}
+	}
+	current, held := findFile(page, name)
+	return held && current.Size == size
+}
+
+// dropEntry removes the entry an upload replaced.
+func (f *Fs) dropEntry(ctx context.Context, dirID, remote string, entry api.File) error {
+	if err := f.client.Delete(ctx, entry.Fid); err != nil && !api.IsAlreadyGone(err) {
+		return fmt.Errorf("quark: remove the previous %q: %w", remote, err)
+	}
+	f.dropName(dirID, entry.FileName)
+	return nil
+}
+
+// findFid returns the entry of a page holding a fid.
+func findFid(page []api.File, fid string) (api.File, bool) {
+	for _, file := range page {
+		if file.Fid == fid {
+			return file, true
+		}
+	}
+	return api.File{}, false
+}
+
+// findFile returns the entry named name.
+func findFile(files []api.File, name string) (api.File, bool) {
+	for _, file := range files {
+		if file.FileName == name {
+			return file, true
+		}
+	}
+	return api.File{}, false
+}
+
+// findSuffixed returns the fid of the entry an upload created beside a taken name: a
+// sibling called "name(n)ext" that holds size bytes.
+func findSuffixed(files []api.File, name string, size int64) string {
+	stem := strings.TrimSuffix(name, path.Ext(name))
+	suffix := path.Ext(name)
+	for _, file := range files {
+		if !file.File || file.Size != size || !strings.HasPrefix(file.FileName, stem+"(") || !strings.HasSuffix(file.FileName, ")"+suffix) {
 			continue
 		}
-		return currentID(object)
+		return file.Fid
 	}
 	return ""
 }
@@ -209,32 +283,44 @@ func (f *Fs) newUploadTask(ctx context.Context, remote string, size int64, forma
 	return pre, nil
 }
 
-// uploadStream uploads size bytes from in as a new file at remote, hashing the
-// parts as they stream so the upload stays single-pass.
+// uploadStream uploads size bytes from in as a new file at remote and settles the
+// name it was sent under.
 func (f *Fs) uploadStream(ctx context.Context, remote string, size int64, formatType string, in io.Reader) error {
-	pre, err := f.newUploadTask(ctx, remote, size, formatType)
+	fid, err := f.uploadUnique(ctx, remote, size, formatType, in)
 	if err != nil {
 		return err
+	}
+	return f.settleName(ctx, remote, size, fid)
+}
+
+// uploadUnique uploads size bytes from in as a new file at remote and returns the fid
+// the server created, without settling the name. A caller that chose a name no other
+// transfer shares has nothing to settle.
+func (f *Fs) uploadUnique(ctx context.Context, remote string, size int64, formatType string, in io.Reader) (string, error) {
+	pre, err := f.newUploadTask(ctx, remote, size, formatType)
+	if err != nil {
+		return "", err
 	}
 	return f.uploadPartsAndCommit(ctx, remote, size, pre, formatType, in)
 }
 
 // uploadPartsAndCommit streams size bytes from in as parts of the pre upload
-// task, hashing inline as they stream, and commits the completed upload.
-func (f *Fs) uploadPartsAndCommit(ctx context.Context, remote string, size int64, pre api.UpPreResp, formatType string, in io.Reader) error {
+// task, hashing inline as they stream, and commits the completed upload. It returns
+// the fid of the entry the server created and leaves the name to the caller.
+func (f *Fs) uploadPartsAndCommit(ctx context.Context, remote string, size int64, pre api.UpPreResp, formatType string, in io.Reader) (string, error) {
 	partSize := int64(pre.Metadata.PartSize)
 	if partSize <= 0 {
-		return fmt.Errorf("quark: pre response has bad part size %d", pre.Metadata.PartSize)
+		return "", fmt.Errorf("quark: pre response has bad part size %d", pre.Metadata.PartSize)
 	}
 	w := newChunkWriter(f, remote, size, pre, formatType, false, numPartsFor(size, partSize))
 	if size > 0 {
 		etags, err := w.uploadParts(ctx, size, partSize, in)
 		if err != nil {
-			return err
+			return "", err
 		}
 		fs.Debugf(remote, "quark: uploaded %d parts (%d bytes)", len(etags), size)
 	}
-	return f.uploadCommit(ctx, remote, size, pre, w.sumMD5(), w.sumSHA1(), w.etags)
+	return f.commitContent(ctx, pre, w.sumMD5(), w.sumSHA1(), w.etags)
 }
 
 // Put uploads the object to the remote. When the source can provide both hashes
@@ -256,16 +342,19 @@ func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options .
 		return nil, err
 	}
 	if finished {
-		// the entry was created by the instant-dedupe response; the visibility
-		// throttle makes it findable right away on the lookup below.
-		time.Sleep(time.Second)
+		// the entry was created by the instant-dedupe response; settleName makes
+		// it visible to the lookup below.
 		if err := f.settleName(ctx, remote, src.Size(), created); err != nil {
 			return nil, err
 		}
 		return f.NewObject(ctx, remote)
 	}
-	if err := f.uploadPartsAndCommit(ctx, remote, size, pre, formatType, in); err != nil {
+	fid, err := f.uploadPartsAndCommit(ctx, remote, size, pre, formatType, in)
+	if err != nil {
 		return nil, fmt.Errorf("quark: upload commit %q: %w", remote, err)
+	}
+	if err := f.settleName(ctx, remote, size, fid); err != nil {
+		return nil, err
 	}
 	return f.NewObject(ctx, remote)
 }
@@ -384,7 +473,6 @@ func (f *Fs) OpenChunkWriter(ctx context.Context, remote string, src fs.ObjectIn
 	if deduped {
 		// The entry exists already; the core skips the transfer, so the name must point
 		// at it before the writer reports so.
-		time.Sleep(time.Second)
 		if err := f.settleName(ctx, remote, src.Size(), created); err != nil {
 			return fs.ChunkWriterInfo{}, nil, err
 		}
@@ -533,11 +621,9 @@ func (w *chunkWriter) uploadParts(ctx context.Context, size, partSize int64, in 
 }
 
 // Close commits the completed upload. In dedupe mode the entry was already
-// created by the instant-dedupe response, so this only waits the visibility
-// throttle before the core looks the object up.
+// created and settled by the pre-check, so there is nothing left to do.
 func (w *chunkWriter) Close(ctx context.Context) error {
 	if w.deduped {
-		time.Sleep(time.Second)
 		return nil
 	}
 	return w.f.uploadCommit(ctx, w.remote, w.size, w.pre, w.sumMD5(), w.sumSHA1(), w.etags)

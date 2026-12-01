@@ -9,6 +9,7 @@ package quark
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -26,6 +27,8 @@ import (
 	"github.com/rclone/rclone/fs/fshttp"
 	"github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/lib/encoder"
+	"github.com/rclone/rclone/lib/random"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -40,6 +43,26 @@ const (
 	// over one URL mirror OpenList's Downloader (Concurrency 3, PartSize 10MB)
 	// and sustain multi-MiB/s throughput.
 	downloadSegmentSize = 10 * 1024 * 1024
+
+	// dirCacheTTL is how long a directory listing answers lookups. A copy
+	// writes many small files into one directory, and without the cache every
+	// upload reads the whole directory again to find the entry it just made.
+	dirCacheTTL = 30 * time.Second
+
+	// lookupPageSize is the page size of the newest-first probe that finds an
+	// entry written a moment ago without reading the whole directory.
+	lookupPageSize = 100
+
+	// downloadPrefetch is how many consecutive files share one signing request.
+	// A copy reads the files of a directory one after another.
+	downloadPrefetch = 20
+
+	// visibilityWait bounds how long an upload waits for its entry to appear in
+	// the listing, which quark updates a moment after the commit.
+	visibilityWait = 3 * time.Second
+
+	// visibilityPoll is the interval between two listing probes of that wait.
+	visibilityPoll = 200 * time.Millisecond
 )
 
 // Register with Fs
@@ -82,7 +105,12 @@ type Fs struct {
 	client   *api.Client
 
 	mu     sync.Mutex
-	dirIDs map[string]string // remote dir path -> fid
+	dirIDs map[string]string      // remote dir path -> fid
+	dirs   map[string]*dirListing // directory fid -> cached entries
+
+	// listingFlight collapses concurrent reads of one directory listing, so a
+	// burst of transfers in the same directory costs one read of it.
+	listingFlight singleflight.Group
 }
 
 // NewFs constructs an Fs from the path, bucket:path
@@ -215,10 +243,286 @@ func splitRemote(remote string) (dir, leaf string) {
 	return remote[:slash], remote[slash+1:]
 }
 
-// purgeDirs drops the resolved directory fid cache after a tree mutation
+// dirListing is one directory's cached entries, keyed by the name quark stores.
+// The listing is immutable once built: a change replaces it, so a reader holds a
+// consistent snapshot without keeping the lock. A listing built from a page of
+// the newest entries is not complete: it can answer for those names, but a name
+// it does not hold may still exist further down the directory.
+type dirListing struct {
+	files    map[string]api.File
+	order    []string // names in listing order, newest first
+	complete bool     // every entry of the directory is present
+	expires  time.Time
+}
+
+// slice returns the entries in listing order.
+func (l *dirListing) slice() []api.File {
+	files := make([]api.File, 0, len(l.order))
+	for _, name := range l.order {
+		files = append(files, l.files[name])
+	}
+	return files
+}
+
+// window returns the fids of up to n files from name onward in listing order, or
+// nil when name is not part of the listing.
+func (l *dirListing) window(name string, n int) []string {
+	start := -1
+	for i, other := range l.order {
+		if other == name {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return nil
+	}
+	fids := make([]string, 0, n)
+	for _, other := range l.order[start:] {
+		file, ok := l.files[other]
+		if !ok || !file.File {
+			continue
+		}
+		fids = append(fids, file.Fid)
+		if len(fids) == n {
+			break
+		}
+	}
+	return fids
+}
+
+// storeDir caches a listing, keeping the first entry of a repeated name.
+func (f *Fs) storeDir(fid string, files []api.File, complete bool) {
+	listing := &dirListing{
+		files:    make(map[string]api.File, len(files)),
+		order:    make([]string, 0, len(files)),
+		complete: complete,
+		expires:  time.Now().Add(dirCacheTTL),
+	}
+	for _, file := range files {
+		if _, seen := listing.files[file.FileName]; seen {
+			continue
+		}
+		listing.files[file.FileName] = file
+		listing.order = append(listing.order, file.FileName)
+	}
+	f.mu.Lock()
+	if f.dirs == nil {
+		f.dirs = map[string]*dirListing{}
+	}
+	f.dirs[fid] = listing
+	f.mu.Unlock()
+}
+
+// cachedDir returns the listing of a directory while it is still fresh.
+func (f *Fs) cachedDir(fid string) (*dirListing, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	listing, ok := f.dirs[fid]
+	if !ok || time.Now().After(listing.expires) {
+		return nil, false
+	}
+	return listing, true
+}
+
+// mergeDir puts the entries of a page ahead of the cached ones, so a freshly
+// probed entry replaces the stale one of the same name. The result stays as
+// complete as the listing it extends.
+func (f *Fs) mergeDir(fid string, files []api.File) {
+	merged := append([]api.File(nil), files...)
+	complete := false
+	if listing, ok := f.cachedDir(fid); ok {
+		merged = append(merged, listing.slice()...)
+		complete = listing.complete
+	}
+	f.storeDir(fid, merged, complete)
+}
+
+// dropName removes one name from a cached listing.
+func (f *Fs) dropName(fid, name string) {
+	listing, ok := f.cachedDir(fid)
+	if !ok {
+		return
+	}
+	files := make([]api.File, 0, len(listing.order))
+	for _, file := range listing.slice() {
+		if file.FileName != name {
+			files = append(files, file)
+		}
+	}
+	f.storeDir(fid, files, listing.complete)
+}
+
+// putName writes one entry into a cached listing, or leaves the cache alone when
+// the directory was never listed.
+func (f *Fs) putName(fid string, file api.File) {
+	listing, ok := f.cachedDir(fid)
+	if !ok {
+		return
+	}
+	f.storeDir(fid, append([]api.File{file}, listing.slice()...), listing.complete)
+}
+
+// listDir returns every entry of a directory, reading it once even when several
+// transfers ask for it at the same time. A cached listing that holds only the
+// newest page is not enough: a caller listing a directory needs all of it. A
+// failed read is not cached, so the next caller retries.
+func (f *Fs) listDir(ctx context.Context, fid string) ([]api.File, error) {
+	if listing, ok := f.cachedDir(fid); ok && listing.complete {
+		return listing.slice(), nil
+	}
+	loaded, err, _ := f.listingFlight.Do(fid, func() (interface{}, error) {
+		if listing, ok := f.cachedDir(fid); ok && listing.complete {
+			return listing.slice(), nil
+		}
+		files, err := f.client.GetFiles(ctx, fid)
+		if err != nil {
+			return nil, err
+		}
+		f.storeDir(fid, files, true)
+		return files, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	files, ok := loaded.([]api.File)
+	if !ok {
+		return nil, fmt.Errorf("quark: unexpected listing type %T", loaded)
+	}
+	return files, nil
+}
+
+// lookup returns the entry named name inside a directory. A fresh cache answers
+// without a request; otherwise the newest page is probed first, because an entry
+// written a moment ago is at its head, and the whole directory is read only when
+// the name is older than that page.
+func (f *Fs) lookup(ctx context.Context, fid, name string, fresh bool) (api.File, error) {
+	if file, found := f.cachedEntry(fid, name); found {
+		return file, nil
+	}
+	if !fresh && f.cacheSettles(fid) {
+		return api.File{}, fs.ErrorObjectNotFound
+	}
+	file, found, err := f.probeNewest(ctx, fid, name)
+	if err != nil {
+		return api.File{}, err
+	}
+	if found {
+		return file, nil
+	}
+	return f.scanDir(ctx, fid, name)
+}
+
+// cachedEntry returns the entry a fresh listing holds for name.
+func (f *Fs) cachedEntry(fid, name string) (api.File, bool) {
+	listing, ok := f.cachedDir(fid)
+	if !ok {
+		return api.File{}, false
+	}
+	file, found := listing.files[name]
+	return file, found
+}
+
+// cacheSettles reports whether the cached listing holds every entry of the
+// directory, so a name it lacks does not exist.
+func (f *Fs) cacheSettles(fid string) bool {
+	listing, ok := f.cachedDir(fid)
+	return ok && listing.complete
+}
+
+// probeNewest looks for name on the newest page of a directory.
+func (f *Fs) probeNewest(ctx context.Context, fid, name string) (api.File, bool, error) {
+	page, _, err := f.client.ListPage(ctx, fid, 1, lookupPageSize)
+	if err != nil {
+		return api.File{}, false, err
+	}
+	file, found := findFile(page, name)
+	if found {
+		f.mergeDir(fid, page)
+	}
+	return file, found, nil
+}
+
+// scanDir reads a whole directory and returns the entry named name.
+func (f *Fs) scanDir(ctx context.Context, fid, name string) (api.File, error) {
+	files, err := f.listDir(ctx, fid)
+	if err != nil {
+		return api.File{}, err
+	}
+	if file, found := findFile(files, name); found {
+		return file, nil
+	}
+	return api.File{}, fs.ErrorObjectNotFound
+}
+
+// forgetObject drops a removed or moved object from its cached listing.
+func (f *Fs) forgetObject(ctx context.Context, o *Object) {
+	dir, leaf := splitRemote(o.remote)
+	fid, err := f.resolveDir(ctx, dir)
+	if err != nil {
+		return
+	}
+	f.dropName(fid, f.opt.Enc.FromStandardName(leaf))
+}
+
+// rememberObject adds an object to the cached listing of its directory.
+func (f *Fs) rememberObject(ctx context.Context, o *Object) {
+	dir, leaf := splitRemote(o.remote)
+	fid, err := f.resolveDir(ctx, dir)
+	if err != nil {
+		return
+	}
+	file := o.info
+	file.FileName = f.opt.Enc.FromStandardName(leaf)
+	f.putName(fid, file)
+}
+
+// placeObject puts an entry under a name in its directory's cached listing,
+// dropping any entry that held the same fid under another name.
+func (f *Fs) placeObject(ctx context.Context, remote, fid string, size int64) {
+	dir, leaf := splitRemote(remote)
+	id, err := f.resolveDir(ctx, dir)
+	if err != nil {
+		return
+	}
+	listing, ok := f.cachedDir(id)
+	if !ok {
+		return
+	}
+	name := f.opt.Enc.FromStandardName(leaf)
+	files := make([]api.File, 0, len(listing.order)+1)
+	files = append(files, api.File{Fid: fid, FileName: name, Size: size, File: true})
+	for _, file := range listing.slice() {
+		if file.Fid == fid || file.FileName == name {
+			continue
+		}
+		files = append(files, file)
+	}
+	f.storeDir(id, files, listing.complete)
+}
+
+// forgetDir drops the listing of a removed directory and its name from the
+// listing of its parent.
+func (f *Fs) forgetDir(ctx context.Context, dir, fid string) {
+	f.mu.Lock()
+	delete(f.dirs, fid)
+	f.mu.Unlock()
+	parent, leaf := splitRemote(dir)
+	if leaf == "" {
+		return
+	}
+	parentID, err := f.resolveDir(ctx, parent)
+	if err != nil {
+		return
+	}
+	f.dropName(parentID, f.opt.Enc.FromStandardName(leaf))
+}
+
+// purgeDirs drops the resolved directory ids and the cached listings
 func (f *Fs) purgeDirs() {
 	f.mu.Lock()
 	f.dirIDs = map[string]string{}
+	f.dirs = map[string]*dirListing{}
 	f.mu.Unlock()
 }
 
@@ -250,6 +554,16 @@ func (f *Fs) resolveDirCreate(ctx context.Context, dir string) (string, error) {
 	return f.resolveDir(ctx, dir)
 }
 
+// setDirID records the fid of a path, building the map when it is still empty.
+func (f *Fs) setDirID(path, id string) {
+	f.mu.Lock()
+	if f.dirIDs == nil {
+		f.dirIDs = map[string]string{}
+	}
+	f.dirIDs[path] = id
+	f.mu.Unlock()
+}
+
 // resolvePath returns the fid for a dir path anchored at the drive root
 // ("" = root folder). Resulting ids are cached. Nothing is created.
 func (f *Fs) resolvePath(ctx context.Context, full string) (string, error) {
@@ -262,9 +576,7 @@ func (f *Fs) resolvePath(ctx context.Context, full string) (string, error) {
 	f.mu.Unlock()
 	if full == "" {
 		id := f.opt.RootFolderID
-		f.mu.Lock()
-		f.dirIDs[""] = id
-		f.mu.Unlock()
+		f.setDirID("", id)
 		return id, nil
 	}
 	parent, leaf := splitRemote(full)
@@ -276,25 +588,24 @@ func (f *Fs) resolvePath(ctx context.Context, full string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	f.mu.Lock()
-	f.dirIDs[full] = id
-	f.mu.Unlock()
+	f.setDirID(full, id)
 	return id, nil
 }
 
 // findDirChild returns the fid of the directory entry named name inside
 // parentID, or fs.ErrorDirNotFound
 func (f *Fs) findDirChild(ctx context.Context, parentID, name string) (string, error) {
-	files, err := f.client.GetFiles(ctx, parentID)
+	file, err := f.lookup(ctx, parentID, name, false)
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return "", fs.ErrorDirNotFound
+	}
 	if err != nil {
 		return "", err
 	}
-	for i := range files {
-		if !files[i].File && files[i].FileName == name {
-			return files[i].Fid, nil
-		}
+	if file.File {
+		return "", fs.ErrorDirNotFound
 	}
-	return "", fs.ErrorDirNotFound
+	return file.Fid, nil
 }
 
 // List the objects and directories in dir into entries
@@ -303,7 +614,7 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 	if err != nil {
 		return nil, err
 	}
-	files, err := f.client.GetFiles(ctx, id)
+	files, err := f.listDir(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("quark: list %q: %w", dir, err)
 	}
@@ -333,6 +644,12 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 // the interface keeps "not found" a true nil. Every upstream rclone backend
 // (azureblob, b2, s3, drive, local, mega) uses this shape.
 func (f *Fs) newObject(ctx context.Context, remote string) (fs.Object, error) {
+	return f.objectAt(ctx, remote, false)
+}
+
+// objectAt returns the object at remote. fresh forces the lookup past the cached
+// listing, for an entry an upload has just created.
+func (f *Fs) objectAt(ctx context.Context, remote string, fresh bool) (fs.Object, error) {
 	dir, leaf := splitRemote(remote)
 	if leaf == "" {
 		return nil, fs.ErrorObjectNotFound
@@ -344,22 +661,17 @@ func (f *Fs) newObject(ctx context.Context, remote string) (fs.Object, error) {
 		// directory on demand; resolveDirCreate handles it at upload time.
 		return nil, fs.ErrorObjectNotFound
 	}
-	files, err := f.client.GetFiles(ctx, parentID)
+	file, err := f.lookup(ctx, parentID, f.opt.Enc.FromStandardName(leaf), fresh)
+	if errors.Is(err, fs.ErrorObjectNotFound) {
+		return nil, fs.ErrorObjectNotFound
+	}
 	if err != nil {
 		return nil, err
 	}
-	name := f.opt.Enc.FromStandardName(leaf)
-	for i := range files {
-		file := &files[i]
-		if file.FileName != name {
-			continue
-		}
-		if file.File {
-			return newObject(f, remote, *file), nil
-		}
+	if !file.File {
 		return nil, fs.ErrorIsDir
 	}
-	return nil, fs.ErrorObjectNotFound
+	return newObject(f, remote, file), nil
 }
 
 // NewObject finds the Object at remote.
@@ -403,11 +715,8 @@ func (f *Fs) Mkdir(ctx context.Context, dir string) error {
 			}
 			return fmt.Errorf("quark: mkdir %q: %w", next, err)
 		}
-		f.mu.Lock()
-		f.dirIDs[next] = fid
-		f.mu.Unlock()
-		// ported throttle from OpenList
-		time.Sleep(time.Second)
+		f.setDirID(next, fid)
+		f.putName(parentID, api.File{Fid: fid, FileName: part, File: false})
 		cur = next
 	}
 	return nil
@@ -422,7 +731,7 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 	if err := f.client.Delete(ctx, id); err != nil {
 		return fmt.Errorf("quark: rmdir %q: %w", dir, err)
 	}
-	f.purgeDirs()
+	f.forgetDir(ctx, dir, id)
 	return nil
 }
 
@@ -436,7 +745,7 @@ func (f *Fs) Purge(ctx context.Context, dir string) error {
 	if err := f.client.Delete(ctx, id); err != nil {
 		return fmt.Errorf("quark: purge %q: %w", dir, err)
 	}
-	f.purgeDirs()
+	f.forgetDir(ctx, dir, id)
 	return nil
 }
 
@@ -456,9 +765,10 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 		return nil, err
 	}
 
-	f.purgeDirs()
+	f.forgetObject(ctx, o)
 	oo := *o
 	oo.remote = remote
+	f.rememberObject(ctx, &oo)
 	return &oo, nil
 }
 
@@ -528,8 +838,12 @@ func (f *Fs) DirMove(ctx context.Context, srcFs fs.Fs, srcRemote, dstRemote stri
 		if err := f.client.Move(ctx, srcID, dstDirID); err != nil {
 			return fmt.Errorf("quark: dir move %q: %w", srcRemote, err)
 		}
+		f.dropName(dstDirID, leaf)
 	}
-	f.purgeDirs()
+	f.forgetDir(ctx, srcRemote, srcID)
+	if dstDirID, err := f.resolveDir(ctx, dstDir); err == nil {
+		f.putName(dstDirID, api.File{Fid: srcID, FileName: leaf, File: false})
+	}
 	return nil
 }
 
@@ -615,35 +929,80 @@ func (o *Object) Remove(ctx context.Context) error {
 	if err := o.fs.client.Delete(ctx, o.info.Fid); err != nil {
 		return fmt.Errorf("quark: delete %q: %w", o.remote, err)
 	}
-	o.fs.purgeDirs()
+	o.fs.forgetObject(ctx, o)
 	return nil
 }
 
-// Update uploads new content for an existing object. Quark cannot modify a
-// file in place, so the new version is uploaded first and the old entry is
-// removed afterwards.
+// Update uploads new content for an existing object. Quark cannot modify a file
+// in place: an upload whose name is taken is stored beside it as "name(1)" and
+// the previous entry is trashed, so the new version is uploaded under a temporary
+// name and takes the canonical one once the old entry is gone. A failed upload
+// leaves the previous version untouched.
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
 	size := src.Size()
 	if size < 0 {
 		return fmt.Errorf("quark: cannot update object %q with unknown size", o.remote)
 	}
-	oldFid := o.info.Fid
-	if err := o.fs.uploadStream(ctx, o.remote, size, fs.MimeType(ctx, src), in); err != nil {
+	temp := tempRemote(o.remote)
+	fid, err := o.fs.uploadUnique(ctx, temp, size, fs.MimeType(ctx, src), in)
+	if err != nil {
 		return err
 	}
-	if err := o.fs.client.Delete(ctx, oldFid); err != nil && !api.IsAlreadyGone(err) {
-		return fmt.Errorf("quark: delete old version of %q: %w", o.remote, err)
+	return o.fs.replaceEntry(ctx, o, fid, size)
+}
+
+// tempRemote returns a name beside remote that no other transfer shares. The
+// extension is dropped so a leftover of an interrupted update is never read as
+// the metadata of the folder it sits in.
+func tempRemote(remote string) string {
+	dir, _ := splitRemote(remote)
+	name := "rclone-tmp-" + random.String(12) + ".tmp"
+	if dir == "" {
+		return name
 	}
-	o.fs.purgeDirs()
-	no, err := o.fs.newObject(ctx, o.remote)
-	if err == nil {
-		// newObject hands back the interface, so assert back to the concrete
-		// type to refresh the receiver's info in place.
-		if n, ok := no.(*Object); ok {
-			*o = *n
+	return dir + "/" + name
+}
+
+// replaceEntry gives remote the bytes an upload committed under a temporary name,
+// whose fid the server named. The previous entry goes first: quark keeps an upload
+// beside a taken name instead of replacing it, so the canonical name has to be free
+// before the rename.
+func (f *Fs) replaceEntry(ctx context.Context, o *Object, fid string, size int64) error {
+	canonical := o.remote
+	if err := f.client.Delete(ctx, o.info.Fid); err != nil && !api.IsAlreadyGone(err) {
+		return fmt.Errorf("quark: delete old version of %q: %w", canonical, err)
+	}
+	f.forgetObject(ctx, o)
+	_, leaf := splitRemote(canonical)
+	if err := f.renameCommitted(ctx, fid, leaf); err != nil {
+		return fmt.Errorf("quark: name the committed %q: %w", canonical, err)
+	}
+	f.placeObject(ctx, canonical, fid, size)
+	o.info.Fid = fid
+	o.info.Size = size
+	o.info.FileName = leaf
+	o.info.UpdatedAt = time.Now().UnixMilli()
+	return nil
+}
+
+// renameCommitted gives a fid a name, retrying while the server finishes indexing
+// the entry an upload created a moment ago.
+func (f *Fs) renameCommitted(ctx context.Context, fid, name string) error {
+	deadline := time.Now().Add(visibilityWait)
+	for {
+		err := f.client.Rename(ctx, fid, name)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(visibilityPoll):
 		}
 	}
-	return err
 }
 
 // Open opens the file for read. The requested span is served as a chain of
@@ -663,11 +1022,48 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 			start = x.Offset
 		}
 	}
-	signedURL, err := o.fs.client.DownloadURL(ctx, o.info.Fid)
+	signedURL, err := o.fs.downloadURL(ctx, o)
 	if err != nil {
 		return nil, err
 	}
 	return &segmentDownload{ctx: ctx, o: o, url: signedURL, offset: start, end: end}, nil
+}
+
+// downloadURL returns a signed URL for o. When the directory listing is cached it
+// signs a window of consecutive entries in one request, because a copy reads the
+// files of a directory one after another.
+func (f *Fs) downloadURL(ctx context.Context, o *Object) (string, error) {
+	if url, ok := f.client.CachedDownloadURL(o.info.Fid); ok {
+		return url, nil
+	}
+	fids := []string{o.info.Fid}
+	dir, leaf := splitRemote(o.remote)
+	if id, err := f.resolveDir(ctx, dir); err == nil {
+		if listing, ok := f.cachedDir(id); ok {
+			if window := listing.window(f.opt.Enc.FromStandardName(leaf), downloadPrefetch); len(window) > 0 {
+				fids = window
+			}
+		}
+	}
+	urls, err := f.client.DownloadURLs(ctx, fids)
+	if err != nil {
+		return "", err
+	}
+	url := urls[o.info.Fid]
+	if url == "" && len(fids) > 1 {
+		// The server answers one entry per fid it still holds, so a prefetched
+		// fid that is gone leaves the batch shorter than the request and the
+		// entries can no longer be matched by position.
+		urls, err = f.client.DownloadURLs(ctx, []string{o.info.Fid})
+		if err != nil {
+			return "", err
+		}
+		url = urls[o.info.Fid]
+	}
+	if url == "" {
+		return "", fmt.Errorf("quark: no download url for %q", o.remote)
+	}
+	return url, nil
 }
 
 // segmentDownload serves the byte span [offset, end] of a quark object by
